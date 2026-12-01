@@ -175,3 +175,184 @@ def test_seed():
     NAA2.run()
 
     assert np.array_equal(NAA1.samples, NAA2.samples)
+
+
+# ---------------------------------------------------------------------------
+# helpers for the tests below
+# ---------------------------------------------------------------------------
+def _gaussian_problem(ne=2000, seed=0):
+    # chi-square misfit of a Gaussian posterior N(mu, sigma^2) per parameter
+    rng = np.random.default_rng(seed)
+    mu, sigma = np.array([0.3, 5.0]), np.array([0.1, 1.0])
+    bounds = ((-1.0, 1.0), (0.0, 10.0))
+    ensemble = rng.uniform([-1.0, 0.0], [1.0, 10.0], (ne, 2))
+    chi2 = np.sum(((ensemble - mu) / sigma) ** 2, axis=1)
+    return ensemble, chi2, bounds, mu, sigma
+
+
+def _searcher_with_ensemble(ensemble, objectives, bounds, n_unevaluated=0):
+    from neighpy import NASearcher
+
+    ne = len(ensemble)
+    NAS = NASearcher(lambda x: 0.0, 1, 1, ne + n_unevaluated, 0, bounds)
+    NAS.samples[:ne] = ensemble
+    NAS.objectives[:ne] = objectives
+    NAS.np = ne
+    return NAS
+
+
+# ---------------------------------------------------------------------------
+# A: log_ppd_scale
+# ---------------------------------------------------------------------------
+def test_log_ppd_scale_from_searcher():
+    ensemble, chi2, bounds, _, _ = _gaussian_problem(ne=50)
+    NAS = _searcher_with_ensemble(ensemble, chi2, bounds, n_unevaluated=10)
+
+    NAA = NAAppraiser(10, searcher=NAS, log_ppd_scale=-0.5, verbose=False)
+    assert NAA.log_ppd == pytest.approx(-0.5 * chi2)
+    # unevaluated models (objective = inf) must not enter the ensemble
+    assert NAA.Ne == 50
+    assert np.all(np.isfinite(NAA.log_ppd))
+
+    NAA_default = NAAppraiser(10, searcher=NAS, verbose=False)
+    assert NAA_default.log_ppd == pytest.approx(-chi2)
+
+
+def test_log_ppd_scale_recovers_gaussian_posterior():
+    # with log_ppd = -0.5 * chi2 the posterior std must match the true one;
+    # with log_ppd = -chi2 it is too small by a factor sqrt(2)
+    ensemble, chi2, bounds, mu, sigma = _gaussian_problem()
+    NAS = _searcher_with_ensemble(ensemble, chi2, bounds)
+    stds = {}
+    for scale in (-0.5, -1.0):
+        NAA = NAAppraiser(
+            5000, searcher=NAS, log_ppd_scale=scale, verbose=False, seed=1
+        )
+        NAA.run(save=False)
+        assert NAA.mean == pytest.approx(mu, rel=0.05, abs=0.02)
+        stds[scale] = np.sqrt(np.diag(NAA.covariance))
+    assert stds[-0.5] == pytest.approx(sigma, rel=0.1)
+    assert stds[-1.0] == pytest.approx(sigma / np.sqrt(2), rel=0.1)
+
+
+# ---------------------------------------------------------------------------
+# B: burn-in
+# ---------------------------------------------------------------------------
+def test_burn_in_discards_first_steps():
+    ensemble, chi2, bounds, _, _ = _gaussian_problem(ne=200)
+    kwargs = dict(
+        initial_ensemble=ensemble, log_ppd=-0.5 * chi2, bounds=bounds, verbose=False
+    )
+    n, burn = 30, 20
+    NAA_burn = NAAppraiser(n, burn_in=burn, seed=3, **kwargs)
+    NAA_full = NAAppraiser(n + burn, burn_in=0, seed=3, **kwargs)
+    NAA_burn.run()
+    NAA_full.run()
+    assert NAA_burn.samples.shape == (n, 2)
+    # same chain, with the first `burn` steps dropped
+    assert np.array_equal(NAA_burn.samples, NAA_full.samples[burn:])
+
+
+# ---------------------------------------------------------------------------
+# C: walker start points
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("start", ["random", "ranked"])
+def test_start_points(start):
+    ensemble, chi2, bounds, _, _ = _gaussian_problem(ne=200)
+    log_ppd = -0.5 * chi2
+    NAA = NAAppraiser(
+        20, n_walkers=5, initial_ensemble=ensemble, log_ppd=log_ppd,
+        bounds=bounds, verbose=False, seed=0,
+    )
+    start_points = NAA._choose_start_points(start, start_fraction=0.2)
+    assert len(set(start_points.tolist())) == 5  # no duplicates
+    assert start_points[0] == np.argmax(log_ppd)
+    if start == "ranked":
+        assert start_points.tolist() == np.argsort(-log_ppd)[:5].tolist()
+    else:
+        threshold = np.sort(log_ppd)[-int(0.2 * 200)]
+        assert np.all(log_ppd[start_points] >= threshold)
+
+
+@pytest.mark.parametrize("start", ["random", "ranked"])
+def test_seed_multiple_walkers(start):
+    ensemble, chi2, bounds, _, _ = _gaussian_problem(ne=200)
+    results = []
+    for _ in range(2):
+        NAA = NAAppraiser(
+            20, n_walkers=4, initial_ensemble=ensemble, log_ppd=-0.5 * chi2,
+            bounds=bounds, verbose=False, seed=7,
+        )
+        NAA.run(start=start)
+        results.append(NAA.samples)
+    assert np.array_equal(results[0], results[1])
+
+
+# ---------------------------------------------------------------------------
+# D: intersections restricted to the bounds, rejection cap
+# ---------------------------------------------------------------------------
+def test_axis_intersections_within_bounds():
+    rng = np.random.default_rng(0)
+    bounds = ((0.0, 1.0),) * 4
+    ensemble = rng.uniform(0, 1, (300, 4))
+    log_ppd = -100 * np.sum((ensemble - 0.95) ** 2, axis=1)
+    NAA = NAAppraiser(
+        10, initial_ensemble=ensemble, log_ppd=log_ppd, bounds=bounds, verbose=False
+    )
+    for _ in range(200):
+        x = rng.uniform(0, 1, 4)
+        axis = rng.integers(4)
+        intersections, cells = NAA._axis_intersections(axis, x)
+        assert len(cells) == len(intersections) + 1
+        assert np.all(intersections > 0) and np.all(intersections < 1)
+        assert np.all(np.diff(intersections) > 0)
+        # every cell returned must be the nearest cell somewhere in the bounds
+        edges = np.concatenate(([0.0], intersections, [1.0]))
+        for c, lo, hi in zip(cells, edges[:-1], edges[1:]):
+            y = x.copy()
+            y[axis] = 0.5 * (lo + hi)
+            assert np.argmin(np.sum(NAA.Cm * (y - ensemble) ** 2, axis=1)) == c
+
+
+def test_rejection_cap():
+    ensemble, chi2, bounds, _, _ = _gaussian_problem(ne=200)
+    NAA = NAAppraiser(
+        50, initial_ensemble=ensemble, log_ppd=-50 * chi2, bounds=bounds,
+        verbose=False, seed=0, max_rejections=1,
+    )
+    with pytest.warns(UserWarning, match="max_rejections"):
+        NAA.run()
+    assert NAA.n_rejection_failures > 0
+    assert np.all(NAA.samples >= NAA.lower) and np.all(NAA.samples <= NAA.upper)
+
+
+# ---------------------------------------------------------------------------
+# E: input validation and sample counts
+# ---------------------------------------------------------------------------
+def test_n_resample_not_divisible_by_n_walkers():
+    ensemble, chi2, bounds, _, _ = _gaussian_problem(ne=200)
+    NAA = NAAppraiser(
+        10, n_walkers=3, initial_ensemble=ensemble, log_ppd=-0.5 * chi2,
+        bounds=bounds, verbose=False, seed=0,
+    )
+    NAA.run()
+    assert NAA.samples.shape == (10, 2)
+
+
+def test_invalid_inputs():
+    ensemble, chi2, bounds, _, _ = _gaussian_problem(ne=20)
+    kwargs = dict(
+        initial_ensemble=ensemble, log_ppd=-0.5 * chi2, bounds=bounds, verbose=False
+    )
+    with pytest.raises(ValueError):
+        NAAppraiser(10, n_walkers=0, **kwargs)
+    with pytest.raises(ValueError):
+        NAAppraiser(10, burn_in=-1, **kwargs)
+
+    NAA = NAAppraiser(10, n_walkers=5, **kwargs)
+    with pytest.raises(ValueError):
+        NAA.run(start_fraction=0.0)  # previously selected *all* cells
+    with pytest.raises(ValueError):
+        NAA.run(start_fraction=0.1)  # 2 candidates for 5 walkers
+    with pytest.raises(ValueError):
+        NAA.run(start="unknown")
