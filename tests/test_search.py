@@ -4,7 +4,6 @@ import pytest
 from scipy.spatial import Voronoi
 from shapely.geometry import LineString, Point
 from shapely.ops import polygonize
-import matplotlib.pyplot as plt
 
 from neighpy import NASearcher
 
@@ -17,7 +16,7 @@ def objective(x: NDArray) -> float:
 def NAS():
     ns = 10
     nr = 5
-    ni = 5
+    ni = 10
     n = 20
     bounds = ((-1.0, 1.0), (0.0, 10.0))
     seed = 42
@@ -56,9 +55,25 @@ def test__get_best_indices(NAS):
     )  # all objectives should be non-zero
 
 
+def test__get_best_indices_with_neg_inf(NAS):
+    new_samples = NAS._initial_random_search()
+    NAS._update_ensemble(new_samples)
+
+    # artificially set some objectives to -inf
+    NAS.objectives[0] = -np.inf
+    NAS.objectives[1] = -np.inf
+
+    inds = NAS._get_best_indices()
+
+    assert len(inds) == NAS.nr
+    assert 0 not in inds  # index with -inf objective should not be selected
+    assert 1 not in inds  # index with -inf objective should not be selected
+    assert NAS.objectives[0] == np.inf  # -inf should be converted to inf
+    assert NAS.objectives[1] == np.inf  # -inf should be converted to
+
+
 @pytest.mark.flaky(reruns=5, only_rerun="assert")
 def test_random_walk_in_voronoi(NAS):
-    _plot = False
 
     old_samples = np.meshgrid(
         np.random.uniform(NAS.lower[0], NAS.upper[0], 5),
@@ -91,26 +106,8 @@ def test_random_walk_in_voronoi(NAS):
                     vk, k, np.random.default_rng(42)
                 )
                 assert new_samples.shape == (NAS.nspnr, NAS.nd)
-                if _plot:
-                    plt.plot(
-                        *(new_samples * scale).T, "o-", color="blue"
-                    )
                 for sample in new_samples:
                     assert poly.contains(Point(sample * scale))
-
-    if _plot:
-        for poly in polys:
-            plt.plot(*poly.exterior.xy, color="black")
-        plt.scatter(*points.T, color="red")
-        plt.axvline(NAS.lower[0], color="black", ls="--")
-        plt.axvline(NAS.upper[0], color="black", ls="--")
-        plt.axhline(NAS.lower[1], color="black", ls="--")
-        plt.axhline(NAS.upper[1], color="black", ls="--")
-
-        eps = 0.05 * np.sqrt(1 / NAS.Cm)
-        plt.xlim(NAS.lower[0] - eps[0], NAS.upper[0] + eps[0])
-        plt.ylim(NAS.lower[1] - eps[1], NAS.upper[1] + eps[1])
-        plt.show()
 
 
 def test_run(NAS):

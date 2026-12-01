@@ -139,21 +139,21 @@ class NASearcher:
         - **objectives** (`NDArray`) - objective function values for each sample.
 
         """
-        # initial random search
-        print("NAI - Initial Random Search")
-        new_samples = self._initial_random_search()
-        self._update_ensemble(new_samples)
-
         n_jobs = min(self.nr, cpu_count()) if parallel else 1
         print("cpu_count is",cpu_count())
         with Parallel(n_jobs=n_jobs) as _parallel:
+            # initial random search
+            print("NAI - Initial Random Search")
+            new_samples = self._initial_random_search()
+            self._update_ensemble(new_samples, _parallel)
+
             # main optimisation loop
             for _ in tqdm(range(self.n), desc="NAI - Optimisation Loop"):
                 t1 = time.time()
                 new_samples = self._resample_best_cells(_parallel)
                 t2 = time.time()
                 
-                self._update_ensemble(new_samples)
+                self._update_ensemble(new_samples, _parallel)
                 t3 = time.time()
 
                 print(f"Execution time random walk: {t2 - t1:.6f} seconds")
@@ -335,6 +335,10 @@ class NASearcher:
         return np.concatenate(new_samples)
 
     def _get_best_indices(self) -> NDArray:
+        # change any -inf to inf for sorting
+        self.objectives = np.where(
+            self.objectives == -np.inf, np.inf, self.objectives
+        )
         # Random permutation before a stable sort so that models with equal
         # objective are picked in random order (cf. `jumble` in the Fortran
         # code) instead of always favouring the lowest index.
@@ -342,11 +346,27 @@ class NASearcher:
         order = np.argsort(self.objectives[perm], kind="stable")
         return perm[order[: self.nr]]
 
-    def _update_ensemble(self, new_samples: NDArray):
+    def _update_ensemble(
+        self, new_samples: NDArray, parallel: Union[Parallel, None] = None
+    ) -> None:
+        """
+        Add a set of new samples to the ensemble and evaluate the objective
+        (one forward model simulation per sample).
+
+        Args:
+            new_samples (NDArray): The new samples to add to the ensemble.
+            parallel (Parallel, optional): A joblib Parallel instance used to
+                run the ensemble of forward simulations in parallel. If None,
+                the simulations are run serially.
+        """
         n = new_samples.shape[0]
         self.samples[self.np : self.np + n] = new_samples
-        self.objectives[self.np : self.np + n] = np.apply_along_axis(
-            self.objective, 1, new_samples
+
+        if parallel is None:
+            parallel = Parallel(n_jobs=1)
+
+        self.objectives[self.np : self.np + n] = parallel(
+            delayed(self.objective)(x) for x in new_samples
         )
         self.np += n
 
