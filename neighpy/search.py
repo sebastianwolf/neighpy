@@ -97,6 +97,12 @@ class NASearcher:
         self.ns = ns  # number of samples generated at each iteration
         self.nr = nr  # number of cells to resample
         self.nspnr = ns // nr  # number of samples per cell to generate
+        # As in Sambridge's NA_sample: if ns is not divisible by nr, the
+        # ns % nr best cells each get one extra sample, so exactly ns samples
+        # are generated per iteration. Index 0 corresponds to the best cell.
+        self._samples_per_cell = np.array(
+            [self.nspnr + (j < ns % nr) for j in range(nr)], dtype=int
+        )
         self.ni = ni  # number of samples from initial random search
         self.n = n  # number of iterations
         self.nt = ni + n * ns  # total number of samples
@@ -120,6 +126,8 @@ class NASearcher:
 
         ss = np.random.SeedSequence(seed)
         self.rngs = [np.random.default_rng(s) for s in ss.spawn(self.nr)]
+        # separate stream for randomly breaking ties between equal misfits
+        self._rng_order = np.random.default_rng(ss.spawn(1)[0])
 
     def run(self, parallel=True) -> None:
         """
@@ -141,18 +149,11 @@ class NASearcher:
         with Parallel(n_jobs=n_jobs) as _parallel:
             # main optimisation loop
             for _ in tqdm(range(self.n), desc="NAI - Optimisation Loop"):
-                inds = self._get_best_indices()
-                self._current_best_ind = inds[0]
-                cells_to_resample = self.samples[inds]
-
                 t1 = time.time()
-                new_samples = _parallel(
-                    delayed(self._random_walk_in_voronoi)(cell, k, rng)
-                    for k, cell, rng in zip(inds, cells_to_resample, self.rngs)
-                )
+                new_samples = self._resample_best_cells(_parallel)
                 t2 = time.time()
                 
-                self._update_ensemble(np.concatenate(new_samples))
+                self._update_ensemble(new_samples)
                 t3 = time.time()
 
                 print(f"Execution time random walk: {t2 - t1:.6f} seconds")
@@ -178,18 +179,11 @@ class NASearcher:
         with Parallel(n_jobs=n_jobs) as _parallel: # this loop only parallelises the voronoi parameter search. Not needed in case the objective function takes MOST of the computational time.
             # main optimisation loop
             for _ in range(self.n):
-                inds = self._get_best_indices()
-                self._current_best_ind = inds[0]
-                cells_to_resample = self.samples[inds]
-
                 t1 = time.time()
-                new_samples = _parallel(
-                    delayed(self._random_walk_in_voronoi)(cell, k, rng)
-                    for k, cell, rng in zip(inds, cells_to_resample, self.rngs)
-                )
+                new_samples = self._resample_best_cells(_parallel)
                 t2 = time.time()
                 
-                self._update_ensemble_external(path,np.concatenate(new_samples))
+                self._update_ensemble_external(path,new_samples)
                 t3 = time.time()
                 # print("new_samples",new_samples)
                 # print("np.concatenate(new_samples)",np.concatenate(new_samples))
@@ -229,18 +223,11 @@ class NASearcher:
         with Parallel(n_jobs=n_jobs) as _parallel: # this loop only parallelises the voronoi parameter search. Not needed in case the objective function takes MOST of the computational time.
             # main optimisation loop
             for _ in range(self.n):
-                inds = self._get_best_indices()
-                self._current_best_ind = inds[0]
-                cells_to_resample = self.samples[inds]
-
                 t1 = time.time()
-                new_samples = _parallel(
-                    delayed(self._random_walk_in_voronoi)(cell, k, rng)
-                    for k, cell, rng in zip(inds, cells_to_resample, self.rngs)
-                )
+                new_samples = self._resample_best_cells(_parallel)
                 t2 = time.time()
                 
-                self._update_ensemble_external_queue(np.concatenate(new_samples))
+                self._update_ensemble_external_queue(new_samples)
                 t3 = time.time()
                 # print("new_samples",new_samples)
                 # print("np.concatenate(new_samples)",np.concatenate(new_samples))
@@ -260,57 +247,100 @@ class NASearcher:
         )
 
     def _random_walk_in_voronoi(
-        self, vk: NDArray, k: int, rng: np.random.Generator
+        self,
+        vk: NDArray,
+        k: int,
+        rng: np.random.Generator,
+        n_samples: Union[int, None] = None,
     ) -> NDArray:
-        # FOLLOWING https://github.com/underworldcode/pyNA/blob/30d1cb7955d6b1389eae885127389ed993fa6940/pyNA/sampler.py#L85
+        """
+        Uniform random walk (Gibbs sampler) inside the Voronoi cell of vk,
+        following NA_sample in Sambridge's NA Fortran code (Sambridge 1999, I).
 
-        # vk is the current voronoi cell
-        # k is the index of the current voronoi cell
+        The walk starts at the cell centre vk and continues from the previous
+        sample; each new sample is the result of one full sweep over all axes,
+        starting from a randomly chosen axis. Distances are measured in the
+        Cm-scaled metric, i.e. each parameter is scaled by its range.
 
-        new_samples = np.empty((self.nspnr, self.nd))
+        Args:
+            vk: centre (model) of the Voronoi cell to resample
+            k: index of vk in self.samples
+            rng: random number generator for this walk
+            n_samples: number of samples to generate (default self.nspnr)
+        """
+        if n_samples is None:
+            n_samples = self.nspnr
+        new_samples = np.empty((n_samples, self.nd))
         old_samples = self.samples[: self.np]
-        walk_length = self.nspnr
-        if k == self._current_best_ind:
-            # best model so walk a bit further
-            walk_length += self.ns % self.nr
 
-        # find cell boundaries along each dimension
-        d2 = np.sum(
-            self.Cm * (vk - old_samples) ** 2, axis=1
-        )  # distance to all other cells
+        xA = vk.copy()  # walk starts at the cell centre
+        # squared (Cm-scaled) distance from xA to all cells
+        d2 = np.sum(self.Cm * (xA - old_samples) ** 2, axis=1)
+        i = rng.integers(self.nd)  # random starting axis
 
-        d2_previous_axis = 0  # distance to previous axis
+        for step in range(n_samples):
+            for _ in range(self.nd):  # one sweep over all axes
+                # remove axis-i component -> squared perpendicular distance
+                # of every cell to the axis through xA parallel to axis i
+                # (cf. NNupdate_dlist in Sambridge's NA Fortran code)
+                d2 -= self.Cm[i] * (xA[i] - old_samples[:, i]) ** 2
+                dk2 = d2[k]  # perpendicular distance of cell centre to axis
 
-        for _step in range(walk_length):
-            xA = vk.copy()  # start of walk at cell centre
-            for i in range(self.nd):  # step along each axis
-                d2_current_axis = self.Cm[i] * (xA[i] - old_samples[:, i]) ** 2
-                d2 += d2_previous_axis - d2_current_axis
-                dk2 = d2[k]  # disctance of cell centre to axis
-
-                # eqn (19) Sambridge 1999
-                vji = old_samples[:, i]
+                # eqn (19) Sambridge 1999, generalised to the Cm-scaled metric:
+                # x_ji = 0.5 * [v_ki + v_ji + (d_k^2 - d_j^2) / (Cm_i (v_ki - v_ji))]
+                # Cells with v_ji == v_ki (including k itself) have a boundary
+                # parallel to the axis and never intersect it, so skip them.
                 vki = vk[i]
-                a = dk2 - d2
-                b = vki - vji
-                xji = 0.5 * (
-                    vki + vji + np.divide(a, b, out=np.zeros_like(a), where=b != 0)
-                )
+                vji = old_samples[:, i]
+                b = self.Cm[i] * (vki - vji)
+                valid = b != 0
+                xji = 0.5 * (vki + vji[valid] + (dk2 - d2[valid]) / b[valid])
 
-                # eqns (20, 21) Sambridge 1999
-                li = np.nanmax(np.hstack((self.lower[i], xji[xji < xA[i]])))
-                ui = np.nanmin(np.hstack((self.upper[i], xji[xji > xA[i]])))
+                # eqns (20, 21) Sambridge 1999: cells below v_ki along the axis
+                # bound the cell from below, cells above bound it from above
+                # (as in NNaxis_intersect in the Fortran code)
+                below = vji[valid] < vki
+                li = max(self.lower[i], np.max(xji[below], initial=-np.inf))
+                ui = min(self.upper[i], np.min(xji[~below], initial=np.inf))
                 xA[i] = rng.uniform(li, ui)
 
-                d2_previous_axis = d2_current_axis
+                # add back axis-i component using the NEW coordinate so that
+                # d2 is again the full distance from the updated xA
+                d2 += self.Cm[i] * (xA[i] - old_samples[:, i]) ** 2
 
-            new_samples[_step] = xA
+                i = (i + 1) % self.nd  # next axis
+
+            new_samples[step] = xA
 
         return new_samples
 
+    def _resample_best_cells(self, _parallel: Parallel) -> NDArray:
+        """
+        Generate ns new samples by random walks in the Voronoi cells of the
+        nr models with lowest objective. Returns an array of shape (ns, nd).
+        """
+        inds = self._get_best_indices()
+        self._current_best_ind = inds[0]
+        # Draw a fresh seed for each walk from the persistent per-cell
+        # generators in the main process. Passing self.rngs directly to
+        # joblib worker processes would not advance their state, so every
+        # iteration would reuse the same random numbers.
+        walk_rngs = [
+            np.random.default_rng(rng.integers(2**63)) for rng in self.rngs
+        ]
+        new_samples = _parallel(
+            delayed(self._random_walk_in_voronoi)(self.samples[k], k, rng, n)
+            for k, rng, n in zip(inds, walk_rngs, self._samples_per_cell)
+        )
+        return np.concatenate(new_samples)
+
     def _get_best_indices(self) -> NDArray:
-        # there may be a faster way to do this using np.argpartition
-        return np.argsort(self.objectives)[: self.nr]
+        # Random permutation before a stable sort so that models with equal
+        # objective are picked in random order (cf. `jumble` in the Fortran
+        # code) instead of always favouring the lowest index.
+        perm = self._rng_order.permutation(len(self.objectives))
+        order = np.argsort(self.objectives[perm], kind="stable")
+        return perm[order[: self.nr]]
 
     def _update_ensemble(self, new_samples: NDArray):
         n = new_samples.shape[0]
